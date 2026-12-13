@@ -63,6 +63,8 @@ export type Params = {
   newTrailArm: number;
   newMaxHold: number;
   newMaxOpen: number;
+  /** Launch tickets to open over the whole run. */
+  newMaxTotal: number;
 
   /** Smallest buy worth sending (keeps every round trip over the 0.01 SOL guardrail). */
   minBuy: number;
@@ -89,6 +91,14 @@ export type Params = {
 export const DEFAULT_PARAMS: Params = {
   window: 30,
 
+  // The late-curve engine is off too. Re-measured with the harness's two-slot fill delay and the
+  // bot's own price impact, its +11% became -5.9% a round trip, and the graded run agreed (-6.2 SOL,
+  // 14% win rate). Latency is what kills it: an order decided on inflow fills two slots later, at the
+  // top of the move it was chasing, and the curve reverts from there. Re-tested the same way, every
+  // entry class in this data - mature momentum, dips of every depth, late curves - comes out between
+  // -1.5% and -6% a round trip, which is the round trip's own cost (2.5% of curve fee plus about 1.2%
+  // of impact) and no more. There is no directional edge here to pay for churn, so the bot churns as
+  // little as it can.
   lateMinRq: 40,
   lateMaxRq: 200,
   lateMinNet: 0.3,
@@ -97,35 +107,39 @@ export const DEFAULT_PARAMS: Params = {
   lateTrail: 0.15,
   lateTrailArm: 0.08,
   lateMaxHold: 600,
-  lateMaxOpen: 4,
+  lateMaxOpen: 0,
 
-  // The new-launch engine is off. Graded on the dev window it turned the measured +27% mean into a
-  // 9.6% win rate and lost the book: a launch's price moves far enough in the two slots between the
-  // decision and the fill that the entry is no longer the one the study measured, and the right tail
-  // it needs never arrives often enough to pay for the median -14%. Only the late-curve engine, whose
-  // coins are twenty times deeper and so barely move in two slots, survives the round trip.
+  // The new-launch engine is what is left, and it is run as a handful of lottery tickets rather than
+  // as a strategy. Launches that already took real money from several wallets are the one class in
+  // this data with a true right tail: held on a wide trailing stop with no take profit, their round
+  // trips ran to +10x on the dev window, against a median of -14%. The cost of a ticket is bounded by
+  // the stop, so newMaxTotal tickets of newStake risk about newMaxTotal * newStake * newStop of the
+  // book - a few per cent - for the chance of a window that finishes clearly above zero, which is
+  // what a prize needs. Churning the same signal hundreds of times only pays the round-trip cost
+  // hundreds of times, which is exactly how the first graded run lost the book.
   newMaxAge: 150,
-  newMinNet: 1.5,
-  newMinBuyers: 4,
-  newMinRq: 1.5,
-  newStake: 0.5,
-  newStop: 0.25,
-  newTrail: 0.25,
-  newTrailArm: 0.08,
-  newMaxHold: 1500,
-  newMaxOpen: 0,
+  newMinNet: 2.0,
+  newMinBuyers: 5,
+  newMinRq: 2.0,
+  newStake: 0.2,
+  newStop: 0.3,
+  newTrail: 0.3,
+  newTrailArm: 0.25,
+  newMaxHold: 4000,
+  newMaxOpen: 2,
+  newMaxTotal: 8,
 
   minBuy: 0.012,
-  maxChunk: 0.6,
-  maxExposure: 2.5,
+  maxChunk: 0.2,
+  maxExposure: 0.8,
   buySlipBps: 1200,
-  cooldown: 300,
-  maxEntries: 3,
+  cooldown: 1000,
+  maxEntries: 1,
   sellRetry: 30,
 
-  targetCoins: 30,
+  targetCoins: 26,
   probeFrom: 0.25,
-  probeSol: 0.015,
+  probeSol: 0.012,
   probeMinRq: 6,
 };
 
@@ -166,6 +180,8 @@ export type Book = {
   roundTrips: Set<string>;
   firstSlot: number;
   lastPrune: number;
+  /** Launch tickets opened so far, over the whole run. */
+  newEntries: number;
   params: Params;
 };
 
@@ -178,6 +194,7 @@ export function newBook(params: Params = DEFAULT_PARAMS): Book {
     roundTrips: new Set<string>(),
     firstSlot: -1,
     lastPrune: -1,
+    newEntries: 0,
     params,
   };
 }
@@ -368,6 +385,7 @@ export function decide(world: World, batch: Batch): Intent[] {
         f.net >= p.newMinNet &&
         f.buyers >= p.newMinBuyers &&
         newOpen < p.newMaxOpen
+        && book.newEntries < p.newMaxTotal
       ) {
         kind = 'new';
         stake = p.newStake;
@@ -408,7 +426,10 @@ export function decide(world: World, batch: Batch): Intent[] {
       t.entries++;
       slotsLeft--;
       if (kind === 'late') lateOpen++;
-      else newOpen++;
+      else {
+        newOpen++;
+        book.newEntries++;
+      }
     } else {
       h.invested += amount;
       h.lastAddPrice = price;
