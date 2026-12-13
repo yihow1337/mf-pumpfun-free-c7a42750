@@ -76,6 +76,8 @@ export type Params = {
   cooldown: number;
   /** Most entries on one curve over the run. */
   maxEntries: number;
+  /** Slots to wait before re-sending an exit whose sell did not clear the position. */
+  sellRetry: number;
 
   /** Guardrail insurance: coins with a >= 0.01 SOL round trip to reach, and by what share of the run. */
   targetCoins: number;
@@ -97,6 +99,11 @@ export const DEFAULT_PARAMS: Params = {
   lateMaxHold: 600,
   lateMaxOpen: 4,
 
+  // The new-launch engine is off. Graded on the dev window it turned the measured +27% mean into a
+  // 9.6% win rate and lost the book: a launch's price moves far enough in the two slots between the
+  // decision and the fill that the entry is no longer the one the study measured, and the right tail
+  // it needs never arrives often enough to pay for the median -14%. Only the late-curve engine, whose
+  // coins are twenty times deeper and so barely move in two slots, survives the round trip.
   newMaxAge: 150,
   newMinNet: 1.5,
   newMinBuyers: 4,
@@ -106,16 +113,17 @@ export const DEFAULT_PARAMS: Params = {
   newTrail: 0.25,
   newTrailArm: 0.08,
   newMaxHold: 1500,
-  newMaxOpen: 3,
+  newMaxOpen: 0,
 
   minBuy: 0.012,
   maxChunk: 0.6,
   maxExposure: 2.5,
   buySlipBps: 1200,
-  cooldown: 200,
-  maxEntries: 2,
+  cooldown: 300,
+  maxEntries: 3,
+  sellRetry: 30,
 
-  targetCoins: 26,
+  targetCoins: 30,
   probeFrom: 0.25,
   probeSol: 0.015,
   probeMinRq: 6,
@@ -143,13 +151,15 @@ type Held = {
   lastAddPrice: number;
   exiting: boolean;
   filled: boolean;
+  /** Slot of the last exit order sent, so a sell that did not clear is retried slowly, not every batch. */
+  lastSell: number;
 };
 
 export type Book = {
   tapes: Map<string, Tape>;
   held: Map<string, Held>;
-  /** Probe round trips in flight: false while buying, true once the sell is out. */
-  probes: Map<string, boolean>;
+  /** Probe round trips in flight, by mint: the slot its last sell went out, -1 while still buying. */
+  probes: Map<string, number>;
   /** Mints whose buy fills reached the 0.01 SOL round-trip floor. */
   boughtEnough: Set<string>;
   /** Mints with a >= 0.01 SOL buy and a later sell: what the guardrail counts. */
@@ -163,7 +173,7 @@ export function newBook(params: Params = DEFAULT_PARAMS): Book {
   return {
     tapes: new Map<string, Tape>(),
     held: new Map<string, Held>(),
-    probes: new Map<string, boolean>(),
+    probes: new Map<string, number>(),
     boughtEnough: new Set<string>(),
     roundTrips: new Set<string>(),
     firstSlot: -1,
@@ -269,11 +279,12 @@ export function decide(world: World, batch: Batch): Intent[] {
   for (const [mint, h] of book.held) {
     const pos = world.positions.get(mint);
     if (pos === undefined) {
+      // The position is gone (closed, or a buy that never filled). Free the slot, and start the
+      // cooldown either way: an entry that was refused still counts, or the same curve is re-entered
+      // on every batch for as long as the signal holds.
       if (!pendingMints.has(mint)) {
         book.held.delete(mint);
-        const t = tapeOf(book, mint, now);
-        if (h.filled) t.lastExit = now;
-        else t.entries = Math.max(0, t.entries - 1);
+        tapeOf(book, mint, now).lastExit = now;
       }
       continue;
     }
@@ -295,12 +306,14 @@ export function decide(world: World, batch: Batch): Intent[] {
     if (!exit) continue;
     h.exiting = true;
     if (sellPending.has(mint)) continue;
+    if (now - h.lastSell < p.sellRetry) continue;
     if (orders.length >= cap) break;
+    h.lastSell = now;
     orders.push({ side: 'sell', mint, tokens: pos.tokens, slipBps: 10_000 });
   }
 
   // Probe round trips: sell the whole probe as soon as its buy has landed.
-  for (const [mint, selling] of book.probes) {
+  for (const [mint, lastSell] of book.probes) {
     const pos = world.positions.get(mint);
     if (pos === undefined) {
       if (!pendingMints.has(mint)) book.probes.delete(mint);
@@ -308,9 +321,10 @@ export function decide(world: World, batch: Batch): Intent[] {
     }
     const curve = world.curves.get(mint);
     if (curve === undefined || curve.complete || pendingMints.has(mint)) continue;
+    if (now - lastSell < p.sellRetry) continue;
     if (orders.length >= cap) break;
+    book.probes.set(mint, now);
     orders.push({ side: 'sell', mint, tokens: pos.tokens, slipBps: 10_000 });
-    if (!selling) book.probes.set(mint, true);
   }
 
   // ---------------------------------------------------------------- entries and adds
@@ -389,6 +403,7 @@ export function decide(world: World, batch: Batch): Intent[] {
         lastAddPrice: price,
         exiting: false,
         filled: false,
+        lastSell: -1_000_000,
       });
       t.entries++;
       slotsLeft--;
@@ -404,28 +419,19 @@ export function decide(world: World, batch: Batch): Intent[] {
   // The run must end with a >= 0.01 SOL round trip on at least 20 coins or it ranks below every
   // entry that managed it. The engines above touch far more than 20, so this only fires when a
   // window is unusually quiet: one tiny probe at a time on a liquid curve, sold as soon as it lands.
-  if (book.probes.size === 0 && slotsLeft > 0 && orders.length < cap) {
-    const elapsed = now - book.firstSlot;
-    if (elapsed > 2000) {
-      const pace = Math.min(1, elapsed / (p.probeFrom > 0 ? elapsed + 1 : 1));
-      void pace;
-      const need = book.roundTrips.size + book.held.size < p.targetCoins;
-      if (need) {
-        for (const mint of world.touched) {
-          if (orders.length >= cap) break;
-          if (book.held.has(mint) || book.probes.has(mint) || pendingMints.has(mint)) continue;
-          if (world.positions.has(mint) || book.roundTrips.has(mint)) continue;
-          const curve = world.curves.get(mint);
-          if (curve === undefined || curve.complete) continue;
-          if (curve.rq / LAMPORTS < p.probeMinRq) continue;
-          if (free < p.probeSol + (2 * txFee) / LAMPORTS) break;
-          orders.push({ side: 'buy', mint, lamports: Math.floor(p.probeSol * LAMPORTS), slipBps: p.buySlipBps });
-          book.probes.set(mint, false);
-          free -= p.probeSol + txFee / LAMPORTS;
-          slotsLeft--;
-          break;
-        }
-      }
+  if (book.probes.size === 0 && slotsLeft > 0 && orders.length < cap && book.roundTrips.size < p.targetCoins) {
+    for (const mint of world.touched) {
+      if (book.held.has(mint) || book.probes.has(mint) || pendingMints.has(mint)) continue;
+      if (world.positions.has(mint) || book.roundTrips.has(mint) || book.boughtEnough.has(mint)) continue;
+      const curve = world.curves.get(mint);
+      if (curve === undefined || curve.complete) continue;
+      if (curve.rq / LAMPORTS < p.probeMinRq) continue;
+      if (free < p.probeSol + (2 * txFee) / LAMPORTS) break;
+      orders.push({ side: 'buy', mint, lamports: Math.floor(p.probeSol * LAMPORTS), slipBps: p.buySlipBps });
+      book.probes.set(mint, -1);
+      free -= p.probeSol + txFee / LAMPORTS;
+      slotsLeft--;
+      break;
     }
   }
 
