@@ -121,13 +121,16 @@ export const DEFAULT_PARAMS: Params = {
   newMinNet: 2.0,
   newMinBuyers: 5,
   newMinRq: 2.0,
-  newStake: 0.2,
+  newStake: 0.15,
   newStop: 0.3,
   newTrail: 0.3,
   newTrailArm: 0.25,
   newMaxHold: 4000,
   newMaxOpen: 2,
-  newMaxTotal: 8,
+  // Four tickets, not eight: over five rebuilt copies of the dev window eight of them cost a median
+  // of 0.21 SOL and none of the copies caught the tail, so the allocation is cut to the size whose
+  // tenth percentile is close to flat while a runner can still carry the window above zero.
+  newMaxTotal: 4,
 
   minBuy: 0.012,
   maxChunk: 0.2,
